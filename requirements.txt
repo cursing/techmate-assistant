@@ -1,0 +1,12 @@
+PySide6
+faster-whisper
+sounddevice
+numpy
+requests
+keyring
+keyboard
+edge-tts
+miniaudio
+pyttsx3
+nvidia-cublas-cu12
+nvidia-cudnn-cu12
