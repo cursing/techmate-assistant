@@ -1,7 +1,7 @@
-"""Buttons with icons, hover colours, a glow on click and a click sound."""
+"""Buttons with icons, a glow on hover, a ripple on click and a click sound."""
 import os, threading
-from PySide6.QtCore import Qt, QSize, QByteArray, QVariantAnimation
-from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor
+from PySide6.QtCore import Qt, QSize, QByteArray, QEasingCurve, QPointF, QRectF, QVariantAnimation
+from PySide6.QtGui import QIcon, QPixmap, QPainter, QPainterPath, QColor
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QPushButton, QGraphicsDropShadowEffect
 from . import voice
@@ -22,13 +22,13 @@ ICONS = {
 }
 STYLE = f"""
 QPushButton {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #34363d, stop:1 #101012);
-  border:1px solid #55575f; border-radius:10px; padding:9px 18px; font-weight:600; }}
+  border:1px solid #55575f; border-radius:14px; padding:10px 20px; font-weight:600; }}
 QPushButton:hover {{ border:1px solid {YELLOW}; color:{YELLOW}; }}
-QPushButton:pressed {{ background:{YELLOW}; color:#000; padding:11px 18px 7px 18px; }}
+QPushButton:pressed {{ background:#101012; padding:11px 20px 9px 20px; }}
 QPushButton#primary {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #ffe34d, stop:1 #e8b800);
   color:#000; border:1px solid {YELLOW}; }}
-QPushButton#primary:hover {{ background:#ffe766; border:1px solid #fff; }}
-QPushButton#primary:pressed {{ background:#c99f00; }}
+QPushButton#primary:hover {{ background:#ffe766; color:#000; border:1px solid #fff; }}
+QPushButton#primary:pressed {{ background:#e8b800; }}
 """
 CLICK_SOUND = {"on": True, "volume": 0.5}
 
@@ -60,8 +60,56 @@ class Button(QPushButton):
         self.setIcon(icon(name, "#000" if primary else YELLOW))
         self.setIconSize(QSize(18, 18))
         self.setCursor(Qt.PointingHandCursor)
-        self.glow = QGraphicsDropShadowEffect(self, offset=self.pos() * 0, color=QColor(YELLOW), blurRadius=0)
+        self.glow = QGraphicsDropShadowEffect(self, offset=QPointF(0, 0), color=QColor(YELLOW), blurRadius=0)
         self.setGraphicsEffect(self.glow)
-        self.pulse = QVariantAnimation(self, duration=450, startValue=28.0, endValue=0.0)
-        self.pulse.valueChanged.connect(self.glow.setBlurRadius)
-        self.clicked.connect(lambda _=False: (self.pulse.start(), click_sound(), slot()))
+        self.light = QVariantAnimation(self, duration=220)
+        self.light.valueChanged.connect(self.glow.setBlurRadius)
+        self.press_at, self.ripple = None, 1.0
+        self.wave = QVariantAnimation(self, duration=600, startValue=0.0, endValue=1.0)
+        self.wave.setEasingCurve(QEasingCurve.OutCubic)
+        self.wave.valueChanged.connect(self.set_ripple)
+        self.clicked.connect(lambda _=False: (self.start_ripple(), click_sound(), slot()))
+
+    def shine(self, radius):
+        self.light.stop()
+        self.light.setStartValue(float(self.glow.blurRadius()))
+        self.light.setEndValue(float(radius))
+        self.light.start()
+
+    def enterEvent(self, event):
+        self.shine(26)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.shine(0)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        self.press_at = event.position()
+        super().mousePressEvent(event)
+
+    def start_ripple(self):
+        self.centre = self.press_at or QPointF(self.rect().center())  # keyboard: from the middle
+        self.press_at = None
+        self.wave.stop()
+        self.wave.start()
+
+    def set_ripple(self, value):
+        self.ripple = value
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.ripple < 1:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing)
+            shape = QPainterPath()
+            shape.addRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 14, 14)
+            p.setClipPath(shape)
+            color = QColor("#fff" if self.objectName() == "primary" else YELLOW)
+            color.setAlphaF(0.55 * (1 - self.ripple))
+            p.setPen(Qt.NoPen)
+            p.setBrush(color)
+            radius = self.width() * 1.1 * self.ripple
+            p.drawEllipse(self.centre, radius, radius)
+            p.end()

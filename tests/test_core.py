@@ -51,3 +51,91 @@ def test_update(tmp_path):
     assert (tmp_path / "app/a.py").read_text() == "x"
     with pytest.raises(ValueError):
         update.apply(zipped("repo-main/../evil"), tmp_path)
+
+@pytest.mark.parametrize("text,want", [
+    ("Κατέβασε το repo techmate updates", ("gh_clone", "techmate updates")),
+    ("Φτιάξε μου νέο repo δοκιμή", ("gh_new", "δοκιμη")),
+    ("Ανέβασε τις αλλαγές", ("gh_push", "")),
+    ("Τι άλλαξε στο project netswitch;", ("gh_changes", "netswitch")),
+    ("Φτιάξε μου μια απλή σελίδα", ("make", "μια απλη σελιδα")),
+    ("Ανέβασε την ένταση", ("volume_up", "")),
+    ("Πες στο Antigravity να διορθώσει το κουμπί", ("agy", "διορθωσει το κουμπι")),
+])
+def test_parse_github(text, want):
+    assert intents.parse(text) == want
+
+def test_push_holds_secrets(tmp_path):
+    from app import github
+    repo, remote = tmp_path / "r", tmp_path / "remote.git"
+    github.run(["git", "init", "--bare", str(remote)])
+    github.run(["git", "init", "-b", "main", str(repo)])
+    github.run(["git", "config", "user.email", "t@t"], repo)
+    github.run(["git", "config", "user.name", "t"], repo)
+    github.run(["git", "remote", "add", "origin", str(remote)], repo)
+    for name in ("a b.py", ".env", "api_token.txt"):
+        (repo / name).write_text("x")
+    files, held = github.pending(repo)
+    assert files == ["a b.py"] and sorted(held) == [".env", "api_token.txt"]
+    github.run(["git", "add", ".env"], repo)  # already staged secret must still stay local
+    github.push(repo, files)
+    assert github.run(["git", "ls-tree", "--name-only", "main"], remote) == "a b.py"
+    assert github.slug("Δοκιμή 2") == "dokimi-2"
+
+def test_machine(monkeypatch):
+    from app import machine
+    assert machine.parse("NVIDIA GeForce RTX 4070 SUPER, 12282\n") == ("NVIDIA GeForce RTX 4070 SUPER", 12282)
+    assert machine.parse("") == ("", 0)
+    for mb, cloud in ((12282, False), (10240, False), (6144, True), (0, True)):
+        monkeypatch.setattr(machine, "gpu", lambda mb=mb: ("x", mb))
+        assert machine.cloud_only({"mode": "auto"}) is cloud
+        assert machine.cloud_only({"mode": "cloud"}) is True
+        assert machine.cloud_only({"mode": "local"}) is False
+
+def test_cloud_route():
+    for q in ("τι ώρα", "εξήγησε μου την άλωση", "τι χρωστάει ο πελάτης Νίκος"):
+        assert "ollama" not in brain.route(q, cloud=True) and brain.route(q, cloud=True)
+    assert brain.route("τι χρωστάει ο πελάτης Νίκος") == ["ollama"]
+
+def test_cloud_hearing(monkeypatch):
+    import numpy as np, requests, threading, wave
+    from app import main, machine, voice, config
+    from app.main import Assistant, Bus
+    seen = {}
+    class R:
+        status_code = 200
+        def raise_for_status(self): pass
+        def json(self): return {"text": " Άνοιξε το Steam. "}
+    monkeypatch.setattr(config, "secret", lambda *a: "k")
+    monkeypatch.setattr(voice.requests, "post", lambda url, **k: seen.update(k, url=url) or R())
+    assert voice.cloud_text(np.zeros(1600, dtype=np.float32), "el") == "Άνοιξε το Steam."
+    with wave.open(io.BytesIO(seen["files"]["file"][1])) as w:
+        assert (w.getframerate(), w.getnframes()) == (16000, 1600)
+    monkeypatch.setattr(machine, "gpu", lambda: ("", 0))
+    monkeypatch.setattr(config, "FILE", Path("/nonexistent/config.json"))
+    a, shown = Assistant(Bus()), []
+    assert a.cloud and not a.cfg["wake_enabled"]
+    a.bus.show.connect(lambda t, b: shown.append(b))
+    a.ears.text = lambda *x, **k: "local"
+    def offline(*x, **k): raise requests.ConnectionError()
+    monkeypatch.setattr(voice, "cloud_text", offline)
+    assert a.hear(None, "") == "local" and "internet" in shown[-1]
+    # private question: nothing is sent unless the user says yes
+    sent = []
+    monkeypatch.setattr(brain, "ask", lambda q, c, cloud: sent.append(q) or "ok")
+    a.ask_user = lambda q: False
+    a.handle("τι χρωστάει ο πελάτης Νίκος"); assert not sent
+    a.ask_user = lambda q: True
+    a.handle("τι χρωστάει ο πελάτης Νίκος"); assert len(sent) == 1
+
+def test_private_answer_uses_offline_voice(monkeypatch):
+    from app import machine, voice
+    from app.main import Assistant, Bus
+    monkeypatch.setattr(machine, "gpu", lambda: ("x", 12282))
+    monkeypatch.setattr(voice, "beep", lambda *a: None)
+    used = []
+    monkeypatch.setattr(voice, "speak", lambda t, c, offline=False: used.append(offline))
+    a = Assistant(Bus())
+    a.handle = lambda text: "50 ευρώ"
+    a.respond("τι χρωστάει ο πελάτης Νίκος")
+    a.respond("πόσο κάνει")
+    assert used == [True, False]

@@ -1,11 +1,12 @@
-import os, subprocess, sys, threading, time
-from PySide6.QtCore import Qt, QTimer, QObject, Signal, QPropertyAnimation, QRectF
+import os, shutil, subprocess, sys, threading, time, webbrowser
+from pathlib import Path
+from PySide6.QtCore import Qt, QTimer, QObject, Signal, QRectF
 from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QPen, QAction
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QSystemTrayIcon, QMenu, QWidget, QLabel, QVBoxLayout, QHBoxLayout,
                                QLineEdit, QCheckBox, QTabWidget, QFormLayout, QSlider,
-                               QFileDialog, QMessageBox, QComboBox)
-from . import actions, brain, config, intents, update, voice, widgets
+                               QFileDialog, QComboBox)
+from . import actions, brain, config, github, glass, intents, machine, update, voice, widgets
 
 YELLOW, DARK = "#FDD103", "#1E1F23"
 ASSETS = config.ROOT / "app" / "assets"
@@ -41,76 +42,90 @@ def render(name, size=64, ring=0.0, dim=False):
 
 class Bus(QObject):
     show = Signal(str, str)
+    sticky = Signal(str, str)
+    goodbye = Signal(str)
     state = Signal(str)
     confirm = Signal(str, object)
     update = Signal(str)
-    quit = Signal()
-
-
-class Overlay(QWidget):
-    """Centre-screen card with what was understood; fades away and never takes focus."""
-
-    def __init__(self):
-        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
-                         | Qt.WindowDoesNotAcceptFocus | Qt.WindowTransparentForInput)
-        self.setStyleSheet(f"QWidget {{ background:{DARK}; border:2px solid {YELLOW}; }} QLabel {{ border:0; }}")
-        box = QVBoxLayout(self)
-        box.setContentsMargins(28, 18, 28, 18)
-        self.title, self.body = QLabel(), QLabel()
-        self.title.setStyleSheet(f"color:{YELLOW};")
-        self.body.setStyleSheet("font-size:21px; font-weight:600;")
-        for label in (self.title, self.body):
-            label.setAlignment(Qt.AlignCenter)
-            label.setTextFormat(Qt.PlainText)
-            label.setWordWrap(True)
-            box.addWidget(label)
-        self.setFixedWidth(520)
-        self.fade = QPropertyAnimation(self, b"windowOpacity")
-        self.fade.setDuration(600)
-        self.fade.setStartValue(1.0)
-        self.fade.setEndValue(0.0)
-        self.fade.finished.connect(lambda: self.windowOpacity() == 0 and self.hide())
-        self.timer = QTimer(singleShot=True)
-        self.timer.timeout.connect(self.fade.start)
-
-    def display(self, title, body):
-        self.fade.stop()
-        self.title.setText(title)
-        self.body.setText(body)
-        self.setWindowOpacity(1)
-        self.adjustSize()
-        screen = QApplication.primaryScreen().availableGeometry()
-        self.move(screen.center().x() - self.width() // 2, screen.center().y() - self.height() // 2)
-        self.show()
-        self.timer.start(min(12000, 2500 + 50 * len(body)))
+    updated = Signal()
+    manual = Signal(str)
 
 
 class Assistant:
     def __init__(self, bus):
         self.bus, self.cfg = bus, config.load()
+        if not config.FILE.exists() and self.cloud:
+            self.cfg["wake_enabled"] = False  # laptops: key or button, to save battery
         self.ears, self.mic = voice.Ears(), voice.Mic()
         self.paused_game = self.paused_user = False
         self.push = threading.Event()
         self.alive = True
 
+    @property
+    def cloud(self):
+        return machine.cloud_only(self.cfg)
+
     def wake_names(self):
         return [self.cfg["wake_name"], *(self.cfg["wake_aliases"] if self.cfg["wake_name"] == "TechMate" else [])]
+
+    def ask_user(self, question):
+        answer = {"ok": False, "done": threading.Event()}
+        self.bus.confirm.emit(question, answer)
+        answer["done"].wait(60)
+        return answer["ok"]
+
+    def use_project(self, folder):
+        self.cfg["project_dir"] = str(folder)
+        config.save(self.cfg)
+
+    def builder(self):
+        order = [self.cfg["builder"], "agy", "claude", "codex"]
+        return next((t for t in order if shutil.which(t)), self.cfg["builder"])
+
+    def github(self, action, arg):
+        if action == "gh_clone":
+            folder = github.clone(arg, self.cfg)
+            self.use_project(folder)
+            return f"Το {folder.name} είναι στον υπολογιστή και είναι το τρέχον project"
+        if action == "gh_new":
+            if not self.ask_user(f"Να φτιάξω νέο ιδιωτικό repo «{github.slug(arg)}»;"):
+                return "Εντάξει, το ακύρωσα"
+            folder = github.create(arg, self.cfg)
+            self.use_project(folder)
+            return f"Έφτιαξα το {folder.name}"
+        folder = github.local(arg, self.cfg)
+        if action == "gh_changes":
+            return github.changes(folder)
+        question, files = github.push_question(folder)
+        if not self.ask_user(question):
+            return "Εντάξει, δεν ανέβασα τίποτα"
+        return github.push(folder, files)
 
     def handle(self, text):
         action, arg = intents.parse(text)
         self.bus.show.emit("Κατάλαβα", f"«{text}»")
-        if action in ("shutdown", "restart", "claude", "codex"):
+        if action.startswith("gh_"):
+            try:
+                return self.github(action, arg)
+            except (github.Problem, subprocess.TimeoutExpired) as e:
+                return str(e)[:200]
+        if action == "make":
+            tool = self.builder()
+            if not self.ask_user(f"Να ζητήσω από το {tool} να φτιάξει: «{arg}»;"):
+                return "Εντάξει, το ακύρωσα"
+            folder = github.projects_dir(self.cfg) / f"{github.slug(arg)[:30] or 'neo'}-{int(time.time())}"
+            folder.mkdir()
+            self.use_project(folder)
+            return brain.open_tool(tool, self.cfg, "Φτιάξε " + arg, cwd=folder)
+        if action in ("shutdown", "restart", "claude", "codex", "agy"):
             question = {"shutdown": "Να κλείσω τον υπολογιστή;", "restart": "Να κάνω επανεκκίνηση;"}.get(
                 action, f"Να στείλω στο {action}: «{arg}»;")
-            answer = {"ok": False, "done": threading.Event()}
-            self.bus.confirm.emit(question, answer)
-            answer["done"].wait(60)
-            if not answer["ok"]:
+            if not self.ask_user(question):
                 return "Εντάξει, το ακύρωσα"
         if action in ("shutdown", "restart"):
             actions.power(action == "restart")
             return "Σε 15 δευτερόλεπτα"
-        if action in ("claude", "codex"):
+        if action in ("claude", "codex", "agy"):
             return brain.open_tool(action, self.cfg, arg)
         if action == "open":
             return actions.open_app(arg, self.cfg)
@@ -133,7 +148,11 @@ class Assistant:
             actions.media_key({"volume_up": 0xAF, "volume_down": 0xAE, "mute": 0xAD}[action],
                               1 if action == "mute" else 5)
             return "Έγινε"
-        return brain.ask(arg, self.cfg)
+        cloud = self.cloud
+        if cloud and brain.private(arg) and not self.ask_user(
+                f"Η ερώτηση μοιάζει να έχει προσωπικά στοιχεία. Να τη στείλω στο cloud για απάντηση;\n\n«{arg}»"):
+            return "Εντάξει, δεν τη στέλνω"
+        return brain.ask(arg, self.cfg, cloud)
 
     def respond(self, text):
         try:
@@ -141,7 +160,8 @@ class Assistant:
             reply = self.handle(text)
             self.bus.show.emit("TechMate", reply)
             voice.beep("done", self.cfg)
-            voice.speak(reply, self.cfg)
+            # the online voice would send a private answer to Microsoft
+            voice.speak(reply, self.cfg, offline=not self.cloud and brain.private(text + " " + reply))
             self.mic.q.queue.clear()  # do not hear our own voice
         except Exception as e:
             voice.beep("error", self.cfg)
@@ -150,14 +170,41 @@ class Assistant:
     def listen_command(self):
         voice.beep("wake", self.cfg)
         self.bus.state.emit("listen")
-        self.bus.show.emit("Σε ακούω", "…")
         self.mic.q.queue.clear()
         audio = self.mic.utterance(lambda: self.alive and not self.paused_game, held=self.key_held)
         if audio is not None:
             hint = "Battle.net, Steam, Chrome, Discord, Overwatch, Skroutz, Claude Code."
-            text = self.ears.text(audio, self.cfg["language"], hint=hint)
+            text = self.hear(audio, hint)
             if text:
                 self.respond(text)
+
+    def hear(self, audio, hint):
+        if not self.cloud:
+            return self.ears.text(audio, self.cfg["language"], hint=hint)
+        try:
+            return voice.cloud_text(audio, self.cfg["language"], hint)
+        except (voice.requests.RequestException, ValueError) as e:
+            self.bus.show.emit("TechMate AI", voice.cloud_problem(e))
+            return self.ears.text(audio, self.cfg["language"], wake=True, hint=hint)
+
+    def cloud_startup(self):
+        if not safe_secret("groq"):
+            self.bus.show.emit("TechMate AI", "Δουλεύω με cloud. Βάλε κλειδί Groq στις Ρυθμίσεις, στις Συνδέσεις.")
+        else:
+            try:
+                voice.requests.head("https://api.groq.com", timeout=4)
+                key = self.cfg["hotkey"].upper()
+                self.bus.show.emit("TechMate AI", f"Έτοιμος με cloud. Πάτα {key} για να μιλήσεις.")
+            except voice.requests.RequestException as e:
+                self.bus.show.emit("TechMate AI", voice.cloud_problem(e))
+        voice.beep("done", self.cfg)
+
+        def download():
+            try:
+                self.ears.download_small()
+            except Exception:
+                pass  # tried again at the next start
+        threading.Thread(target=download, daemon=True).start()
 
     def key_held(self):
         try:
@@ -166,13 +213,36 @@ class Assistant:
         except Exception:
             return False
 
+    def game_running(self):
+        if os.name != "nt" or not self.cfg["pause_in_games"]:
+            return False
+        now = actions.running()
+        return actions.fullscreen() or any(p.lower() in now for p in self.cfg["game_processes"])
+
+    def startup(self):
+        try:
+            if self.game_running():
+                self.bus.show.emit("TechMate AI", "Ενεργοποιήθηκε. Περιμένει να κλείσει το παιχνίδι.")
+                return
+            if self.cloud:
+                self.cloud_startup()
+                return
+            self.bus.sticky.emit("TechMate AI", "Το σύστημα φορτώνει…")
+            self.ears.preload()
+            if self.alive:
+                voice.beep("done", self.cfg)
+                self.bus.show.emit("TechMate AI", "Το σύστημα ενεργοποιήθηκε. Είμαι έτοιμος.")
+        except Exception as e:
+            self.bus.show.emit("Δεν φόρτωσε το μοντέλο φωνής", str(e)[:200])
+
     def loop(self):
+        self.startup()
         while self.alive:
             try:
                 wake = self.cfg["wake_enabled"] and not self.paused_user
                 if self.paused_game or not (wake or self.push.is_set()):
                     self.mic.stop()
-                    self.bus.state.emit("off")
+                    self.bus.state.emit("off" if self.paused_game or self.paused_user else "idle")
                     time.sleep(0.2)
                     continue
                 self.mic.start()
@@ -203,7 +273,8 @@ class Assistant:
                 if os.name == "nt":
                     now = actions.running()
                     if before is not None and actions.opened(before, now, self.cfg["close_apps"]):
-                        self.bus.quit.emit()
+                        started = actions.opened(before, now, self.cfg["close_apps"])
+                        self.bus.goodbye.emit(", ".join(sorted(started)))
                         return
                     before = now
                     playing = self.cfg["pause_in_games"] and (
@@ -253,6 +324,14 @@ class Settings(QWidget):
             return box
 
         f = page("Εφαρμογή", "gear")
+        self.mode = QComboBox()
+        for label, key in (("Αυτόματα", "auto"), ("Μόνο cloud", "cloud"), ("Τοπικά και cloud", "local")):
+            self.mode.addItem(label, key)
+        self.mode.setCurrentIndex(self.mode.findData(cfg["mode"])); f.addRow("Λειτουργία", self.mode)
+        info = QLabel(machine.describe(cfg["mode"]))
+        info.setStyleSheet(f"color:{YELLOW}; background:transparent;")
+        self.mode.currentIndexChanged.connect(lambda _: info.setText(machine.describe(self.mode.currentData())))
+        f.addRow("", info)
         self.name = QLineEdit(cfg["wake_name"]); f.addRow("Όνομα αφύπνισης", self.name)
         self.wake = check(f, "Ξυπνάει με το όνομα", "wake_enabled")
         self.lang = QComboBox(); self.lang.addItem("Ελληνικά", "el"); self.lang.addItem("English", "en")
@@ -260,7 +339,12 @@ class Settings(QWidget):
         self.hotkey = QLineEdit(cfg["hotkey"]); f.addRow("Πλήκτρο", self.hotkey)
         self.speak = check(f, "Απαντάει με φωνή", "speak")
         self.autostart = check(f, "Ξεκινάει με τα Windows", "autostart")
+        self.updates = QComboBox()
+        for label, key in (("Αυτόματα", "auto"), ("Να με ρωτάει", "ask"), ("Ποτέ", "off")):
+            self.updates.addItem(label, key)
+        self.updates.setCurrentIndex(self.updates.findData(cfg["updates"])); f.addRow("Ενημερώσεις", self.updates)
         f.addRow("Έκδοση", QLabel(update.current()))
+        f.addRow("", widgets.Button("Έλεγχος τώρα", "update", lambda: self.check_update()))
 
         f = page("Παιχνίδια", "game")
         self.games = check(f, "Πάγωμα στα παιχνίδια", "pause_in_games")
@@ -286,6 +370,22 @@ class Settings(QWidget):
         f.addRow("", widgets.Button("Διάλεξε φάκελο", "folder", lambda: self.project.setText(
             QFileDialog.getExistingDirectory(self) or self.project.text())))
         self.model = QLineEdit(cfg["ollama_model"]); f.addRow("Τοπικό μοντέλο", self.model)
+        row = QHBoxLayout()
+        row.addWidget(widgets.Button("Σύνδεση", "link", lambda: self.notice(brain.open_tool("agy", app.cfg, login=True))))
+        row.addWidget(widgets.Button("Οδηγίες εγκατάστασης", "folder",
+                                     lambda: webbrowser.open("https://antigravity.google/docs/cli")))
+        f.addRow("Antigravity (δωρεάν)", row)
+        row = QHBoxLayout()
+        row.addWidget(widgets.Button("Εγκατάσταση", "update", self.install_github))
+        row.addWidget(widgets.Button("Σύνδεση", "link", self.login_github))
+        f.addRow("GitHub", row)
+        self.builder = QComboBox()
+        for label, key in (("Antigravity", "agy"), ("Claude Code", "claude"), ("ChatGPT (Codex)", "codex")):
+            self.builder.addItem(label, key)
+        self.builder.setCurrentIndex(self.builder.findData(cfg["builder"])); f.addRow("Φτιάχνει με", self.builder)
+        self.projects = QLineEdit(cfg["projects_dir"])
+        self.projects.setPlaceholderText(str(Path.home() / "Documents" / "TechMate Projects"))
+        f.addRow("Τα projects μου", self.projects)
 
         f = page("Εμφάνιση", "paint")
         self.background = cfg["background"]
@@ -305,7 +405,29 @@ class Settings(QWidget):
         self.set_background(self.background)
 
     def notice(self, text):
-        QMessageBox.information(self, "TechMate AI", text)
+        glass.tell(text, self)
+
+    def check_update(self):
+        v = update.available()
+        if v:
+            self.app.bus.manual.emit(v)
+        else:
+            self.notice("Έχεις την τελευταία έκδοση")
+
+    def console(self, command):
+        if os.name == "nt":
+            subprocess.Popen(["cmd", "/k", command], creationflags=subprocess.CREATE_NEW_CONSOLE)
+
+    def install_github(self):
+        if glass.ask("Να εγκαταστήσω το Git και το GitHub CLI με το winget;", self):
+            self.console("winget install -e --id Git.Git && winget install -e --id GitHub.cli "
+                         "&& echo Kleise kai anoixe xana to TechMate AI")
+
+    def login_github(self):
+        if shutil.which("gh"):
+            self.console("gh auth login --web --git-protocol https && gh auth setup-git")
+        else:
+            self.notice("Πρώτα πάτα «Εγκατάσταση» και άνοιξε ξανά τον βοηθό")
 
     def add_close_app(self):
         path, _ = QFileDialog.getOpenFileName(self, "Εφαρμογή", "C:/", "Εφαρμογές (*.exe)")
@@ -328,10 +450,12 @@ class Settings(QWidget):
 
     def save(self):
         cfg = self.app.cfg
-        cfg.update(wake_name=self.name.text().strip() or "TechMate", wake_enabled=self.wake.isChecked(),
+        was_cloud = self.app.cloud
+        cfg.update(mode=self.mode.currentData(), wake_name=self.name.text().strip() or "TechMate", wake_enabled=self.wake.isChecked(),
                    language=self.lang.currentData(), hotkey=self.hotkey.text().strip().lower() or "f9",
                    speak=self.speak.isChecked(), sounds=self.sounds.isChecked(), volume=self.volume.value() / 100,
-                   active_claude=self.account.currentIndex() + 1, project_dir=self.project.text(),
+                   updates=self.updates.currentData(), builder=self.builder.currentData(),
+                   projects_dir=self.projects.text().strip(), active_claude=self.account.currentIndex() + 1, project_dir=self.project.text(),
                    ollama_model=self.model.text().strip(), pause_in_games=self.games.isChecked(),
                    game_processes=[p.strip() for p in self.processes.text().split(",") if p.strip()],
                    background=self.background, autostart=self.autostart.isChecked(),
@@ -339,6 +463,8 @@ class Settings(QWidget):
         if os.name == "nt":
             actions.set_autostart(cfg["autostart"])
         config.save(cfg)
+        if self.app.cloud and not was_cloud:  # free the graphics card without blocking the window
+            threading.Thread(target=lambda: (self.app.ears.unload(), brain.unload(cfg)), daemon=True).start()
         widgets.CLICK_SOUND.update(on=cfg["sounds"], volume=cfg["volume"])
         for name, edit in self.keys.items():
             if edit.text().strip():
@@ -376,7 +502,7 @@ def main():
             return
     bus = Bus()
     app = Assistant(bus)
-    overlay = Overlay()
+    overlay = glass.Overlay(render("big.svg", 144), lambda: app.mic.level)
     settings = Settings(app)
     widgets.CLICK_SOUND.update(on=app.cfg["sounds"], volume=app.cfg["volume"])
     tray = QSystemTrayIcon(QIcon(render("tray.svg")))
@@ -391,11 +517,7 @@ def main():
     blink = QTimer(); blink.timeout.connect(animate); blink.start(450)
 
     def confirm(question, answer):
-        box = QMessageBox(QMessageBox.Question, "TechMate AI", question, QMessageBox.Yes | QMessageBox.No)
-        box.setTextFormat(Qt.PlainText)
-        box.setDefaultButton(QMessageBox.No)
-        box.setWindowFlag(Qt.WindowStaysOnTopHint)
-        answer["ok"] = box.exec() == QMessageBox.Yes
+        answer["ok"] = glass.ask(question, seconds=58)  # the assistant stops waiting at 60
         answer["done"].set()
 
     def restart():
@@ -407,20 +529,44 @@ def main():
         subprocess.Popen([sys.executable, str(config.ROOT / "start.pyw")], cwd=config.ROOT)
         qt.quit()
 
-    def offer_update(v):
-        if QMessageBox.question(None, "TechMate AI", f"Υπάρχει νέα έκδοση {v}. Να την εγκαταστήσω;") != QMessageBox.Yes:
-            return
+    updating = threading.Event()
+
+    def install_update():
         try:
             update.install()
-            restart()
+            bus.updated.emit()
         except Exception as e:
-            QMessageBox.warning(None, "TechMate AI", f"Η ενημέρωση απέτυχε: {e}")
+            updating.clear()
+            bus.show.emit("Η ενημέρωση απέτυχε", str(e)[:200])
 
-    bus.show.connect(overlay.display)
+    def offer_update(v, manual=False):
+        mode = app.cfg["updates"]
+        if updating.is_set() or (mode == "off" and not manual):
+            return
+        if mode != "auto":
+            if not glass.ask(f"Υπάρχει νέα έκδοση {v}. Να την εγκαταστήσω;"):
+                return
+        updating.set()
+        bus.show.emit("TechMate AI", f"Εγκαθιστώ την έκδοση {v}. Θα ξανανοίξω μόνος μου.")
+        threading.Thread(target=install_update, daemon=True).start()
+
+    def check_updates():
+        while app.alive:
+            if app.cfg["updates"] != "off" and not app.paused_game:
+                v = update.available()
+                if v:
+                    bus.update.emit(v)
+            time.sleep(6 * 3600)
+
+    bus.show.connect(lambda title, body: app.alive and overlay.display(title, body))
     bus.state.connect(lambda s: state.__setitem__(0, s))
+    bus.state.connect(lambda s: app.alive and overlay.state(s))
     bus.confirm.connect(confirm)
     bus.update.connect(offer_update)
-    bus.quit.connect(lambda: close())
+    bus.updated.connect(restart)
+    bus.manual.connect(lambda v: offer_update(v, manual=True))
+    bus.sticky.connect(lambda title, body: overlay.display(title, body, hold=True))
+    bus.goodbye.connect(lambda name: goodbye(name))
 
     menu = QMenu()
 
@@ -443,10 +589,16 @@ def main():
         tray.hide()
         qt.quit()
 
+    def goodbye(name):
+        app.alive = False  # microphone and replies stop at once
+        overlay.display("Το σύστημα απενεργοποιήθηκε", f"Άνοιξε το {name}. Το TechMate AI τερματίζεται.", hold=True)
+        voice.beep("done", app.cfg)
+        QTimer.singleShot(5000, close)
+
     item("Μίλα τώρα", "mic", app.push.set)
     item("Ρυθμίσεις", "gear", show_settings)
     pause = item("Παύση μικροφώνου", "pause", toggle_pause)
-    item("Έλεγχος ενημέρωσης", "update", lambda: (lambda v: offer_update(v) if v else
+    item("Έλεγχος ενημέρωσης", "update", lambda: (lambda v: offer_update(v, manual=True) if v else
                                        bus.show.emit("TechMate AI", "Έχεις την τελευταία έκδοση"))(update.available()))
     item("Κλείσιμο", "power", close)
     tray.setContextMenu(menu)
@@ -456,7 +608,7 @@ def main():
     bind_hotkey(app)
     threading.Thread(target=app.loop, daemon=True).start()
     threading.Thread(target=app.watch_games, daemon=True).start()
-    threading.Thread(target=lambda: (lambda v: v and bus.update.emit(v))(update.available()), daemon=True).start()
+    threading.Thread(target=check_updates, daemon=True).start()
     code = qt.exec()
     os._exit(code)  # ends the process for sure, so the graphics card is released
 

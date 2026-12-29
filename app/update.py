@@ -1,5 +1,5 @@
 """Updates from the public GitHub repo. Only app files are replaced; settings stay in APPDATA."""
-import io, subprocess, sys, zipfile
+import io, shutil, subprocess, sys, zipfile
 import requests
 from .config import ROOT
 
@@ -47,9 +47,12 @@ def apply(data, root=ROOT):
 def install():
     r = requests.get(f"https://codeload.github.com/{REPO}/zip/refs/heads/main", timeout=60)
     r.raise_for_status()
-    reqs = ROOT / "requirements.txt"
-    before = reqs.read_bytes()
+    names = ["requirements.txt"] + (["requirements-gpu.txt"] if shutil.which("nvidia-smi") else [])
+    read = lambda: {n: (ROOT / n).read_bytes() if (ROOT / n).exists() else b"" for n in names}
+    before = read()
     apply(r.content)
-    if reqs.read_bytes() != before:
-        python = sys.executable.replace("pythonw.exe", "python.exe")
-        subprocess.run([python, "-m", "pip", "install", "-r", str(reqs)], check=True)
+    python = sys.executable.replace("pythonw.exe", "python.exe")
+    for n, data in read().items():
+        if data != before[n]:
+            subprocess.run([python, "-m", "pip", "install", "-r", str(ROOT / n)], check=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

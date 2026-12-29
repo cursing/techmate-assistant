@@ -1,6 +1,8 @@
 import asyncio, gc, io, math, os, queue, site, struct, tempfile, threading, wave
 from pathlib import Path
 import numpy as np
+import requests
+from . import config
 
 RATE = 16000
 
@@ -10,6 +12,37 @@ def add_cuda_paths():
         for d in Path(base, "nvidia").glob("*/bin"):
             os.add_dll_directory(str(d))
             os.environ["PATH"] = str(d) + os.pathsep + os.environ["PATH"]
+
+
+def cloud_text(audio, lang, hint=""):
+    """Speech to text at Groq. Raises RequestException without internet, ValueError without a key."""
+    key = config.secret("groq")
+    if not key:
+        raise ValueError("Λείπει το κλειδί Groq. Βάλ' το στις Ρυθμίσεις, στις Συνδέσεις.")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE)
+        w.writeframes((np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
+    r = requests.post("https://api.groq.com/openai/v1/audio/transcriptions", timeout=(4, 30),
+                      headers={"Authorization": f"Bearer {key}"},
+                      files={"file": ("voice.wav", buf.getvalue(), "audio/wav")},
+                      data={"model": "whisper-large-v3-turbo", "language": lang, "prompt": hint, "temperature": "0"})
+    r.raise_for_status()
+    return r.json()["text"].strip()
+
+
+def cloud_problem(error):
+    """What to tell the user when the cloud could not hear the sentence."""
+    if isinstance(error, ValueError) and not isinstance(error, requests.RequestException):
+        return str(error)
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    if status in (401, 403):
+        return "Η Groq δεν δέχεται το κλειδί. Έλεγξέ το στις Συνδέσεις."
+    if status == 429:
+        return "Τελείωσε προσωρινά το δωρεάν όριο της Groq. Κάνω μόνο βασικές εντολές."
+    if status:
+        return f"Η Groq έχει πρόβλημα ({status}). Κάνω μόνο βασικές εντολές."
+    return "Δεν υπάρχει internet. Κάνω μόνο βασικές εντολές."
 
 
 class Ears:
@@ -26,20 +59,32 @@ class Ears:
         list(model.transcribe(np.zeros(RATE, dtype=np.float32), language="el")[0])
         return model
 
+    def model(self, wake):
+        if wake:
+            self.small = self.small or self.load("small", "cpu")
+            return self.small
+        if not self.main:
+            try:
+                if os.name == "nt":
+                    add_cuda_paths()
+                self.main = self.load("large-v3-turbo", "cuda")
+            except Exception:
+                self.main = self.load("small", "cpu")
+        return self.main
+
+    def download_small(self):
+        """Keeps the small model on disk for when there is no internet, without loading it."""
+        from faster_whisper import download_model
+        download_model("small")
+
+    def preload(self):
+        with self.lock:
+            self.model(True)
+            self.model(False)
+
     def text(self, audio, lang, wake=False, hint=""):
         with self.lock:
-            if wake:
-                self.small = self.small or self.load("small", "cpu")
-                model = self.small
-            else:
-                if not self.main:
-                    try:
-                        if os.name == "nt":
-                            add_cuda_paths()
-                        self.main = self.load("large-v3-turbo", "cuda")
-                    except Exception:
-                        self.main = self.load("small", "cpu")
-                model = self.main
+            model = self.model(wake)
             parts, _ = model.transcribe(audio, language=lang, initial_prompt=hint or None, vad_filter=True)
             return " ".join(p.text for p in parts).strip()
 
@@ -53,6 +98,7 @@ class Mic:
     def __init__(self):
         self.q = queue.Queue()
         self.stream = None
+        self.level = 0.0  # loudness now, for the wave
 
     def start(self):
         import sounddevice as sd
@@ -75,7 +121,8 @@ class Mic:
                 block = self.q.get(timeout=0.2)
             except queue.Empty:
                 continue
-            loud = math.sqrt(float(np.mean(block ** 2))) > threshold
+            self.level = math.sqrt(float(np.mean(block ** 2)))
+            loud = self.level > threshold
             started = started or loud
             blocks.append(block)
             if not started:
@@ -86,6 +133,7 @@ class Mic:
             quiet = 0 if loud else quiet + 1
             if quiet >= silence * 10 and not held():
                 break
+        self.level = 0.0
         return np.concatenate(blocks) if started else None
 
 
@@ -108,11 +156,13 @@ def beep(kind, cfg):
         winsound.PlaySound(tone(SOUNDS[kind], cfg["volume"]), winsound.SND_MEMORY)
 
 
-def speak(text, cfg):
+def speak(text, cfg, offline=False):
     """Online Greek voice; without internet falls back to the Windows voice."""
     if not cfg["speak"]:
         return
     try:
+        if offline:
+            raise RuntimeError("private answer: only the Windows voice")
         import edge_tts, miniaudio, sounddevice as sd
         voice = "el-GR-NestorasNeural" if cfg["language"] == "el" else "en-US-GuyNeural"
         path = Path(tempfile.gettempdir()) / "tm_say.mp3"

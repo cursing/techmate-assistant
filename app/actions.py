@@ -139,11 +139,12 @@ def fullscreen():
 def set_autostart(on):
     import winreg
     from .config import ROOT
-    python = ROOT / ".venv" / "Scripts" / "pythonw.exe"
+    exe = ROOT / "TechMateAI.exe"
+    command = f'"{exe}"' if exe.exists() else f'"{ROOT / ".venv" / "Scripts" / "pythonw.exe"}" "{ROOT / "start.pyw"}"'
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run",
                         0, winreg.KEY_SET_VALUE) as key:
         if on:
-            winreg.SetValueEx(key, "TechMateAI", 0, winreg.REG_SZ, f'"{python}" "{ROOT / "start.pyw"}"')
+            winreg.SetValueEx(key, "TechMateAI", 0, winreg.REG_SZ, command)
         else:
             try:
                 winreg.DeleteValue(key, "TechMateAI")

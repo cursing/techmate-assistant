@@ -69,11 +69,20 @@ PRIVATE = ("κωδικος προσβασης", "password", "συνθηματι�
 HARD = ("εξηγησε", "αναλυσε", "συγκρινε", "γραψε", "σχεδιασε", "μεταφρασε", "υπολογισε", "κωδικα")
 
 
-def route(q):
-    """Which models to try, best first. Private things never leave the computer."""
+def private(q):
+    return any(norm(w) in norm(q) for w in PRIVATE)
+
+
+def route(q, cloud=False):
+    """Which models to try, best first. With a local model, private things never leave the computer;
+    on a cloud-only computer the caller must have asked the user first."""
+    if cloud:
+        return [name for name in order(q) if name != "ollama"]
+    return ["ollama"] if private(q) else order(q)
+
+
+def order(q):
     text = norm(q)
-    if any(norm(w) in text for w in PRIVATE):
-        return ["ollama"]
     if any(w in text for w in HARD) or len(text.split()) > 30:
         return ["chatgpt", "gemini", "groq", "ollama"]
     if len(text.split()) <= 4:
@@ -81,16 +90,18 @@ def route(q):
     return ["gemini", "groq", "ollama", "chatgpt"]
 
 
-def ask(q, cfg):
+def ask(q, cfg, cloud=False):
     backends = {"gemini": gemini, "groq": groq, "ollama": ollama, "chatgpt": chatgpt}
-    for name in route(q):
+    for name in route(q, cloud):
         try:
             answer = backends[name](q, cfg)
             if answer:
                 return answer.strip()
         except Exception:
             continue
-    if route(q) == ["ollama"]:
+    if cloud:
+        return "Δεν πήρα απάντηση από το cloud. Έλεγξε το internet και τα κλειδιά στις Συνδέσεις."
+    if private(q):
         return "Αυτό το κρατάω στον υπολογιστή, αλλά το Ollama δεν τρέχει."
     return "Δεν έχω διαθέσιμο μοντέλο. Βάλε κλειδί Gemini ή Groq στις ρυθμίσεις, ή άνοιξε το Ollama."
 
@@ -103,7 +114,7 @@ def account_env(tool, number):
     return env
 
 
-def open_tool(tool, cfg, prompt="", login=False, number=None):
+def open_tool(tool, cfg, prompt="", login=False, number=None, cwd=None):
     """Opens the official CLI in its own window, so the user sees and approves every change."""
     exe = shutil.which(tool)
     if not exe:
@@ -113,8 +124,10 @@ def open_tool(tool, cfg, prompt="", login=False, number=None):
         args.append("login")
     elif prompt:
         # .cmd launchers go through cmd.exe: drop its special characters
-        args.append(re.sub(r'[&|<>^%!"\r\n]', " ", prompt))
+        prompt = re.sub(r'[&|<>^%!"\r\n]', " ", prompt)
+        args += ["-i", prompt] if tool == "agy" else [prompt]
     number = number or (cfg["active_claude"] if tool == "claude" else 1)
-    subprocess.Popen(args, env=account_env(tool, number), cwd=cfg["project_dir"] or None,
+    env = None if tool == "agy" else account_env(tool, number)
+    subprocess.Popen(args, env=env, cwd=cwd or cfg["project_dir"] or None,
                      creationflags=subprocess.CREATE_NEW_CONSOLE)
     return f"Άνοιξα το {tool}"
