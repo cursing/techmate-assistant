@@ -204,3 +204,97 @@ def test_techmate(monkeypatch):
     with pytest.raises(techmate.Problem):
         techmate.ask("τι έχω")
     assert techmate.secret_words("ποιο είναι το IBAN μου") and not techmate.secret_words("βρες τον πελάτη Νίκο")
+
+
+def assistant(monkeypatch, mb):
+    from app import machine, voice
+    from app.main import Assistant, Bus
+    monkeypatch.setattr(machine, "gpu", lambda: ("x", mb))
+    monkeypatch.setattr(voice, "beep", lambda *a: None)
+    monkeypatch.setattr(techmate, "linked", lambda: False)
+    return Assistant(Bus())
+
+
+def test_opencode_rules():
+    import json
+    from app import coder
+    for local in (True, False):
+        data = json.loads(coder.settings(local))
+        asked = {r["action"] for r in data["permissions"] if r["effect"] == "ask"}
+        assert {"edit", "shell", "execute", "websearch"} <= asked
+        assert all(r["effect"] == "ask" for r in data["permissions"])
+        assert ("127.0.0.1" in json.dumps(data)) is local
+
+
+def test_opencode_place_and_consent(monkeypatch):
+    from app import coder
+    assert intents.parse("Πες στο OpenCode να διορθώσει το μενού") == ("opencode", "διορθωσει το μενου")
+    opened, asked = [], []
+    monkeypatch.setattr(coder, "installed_models", lambda: ["qwen3.5:9b"])
+    monkeypatch.setattr(coder, "open_window", lambda cfg, p, local, folder: opened.append(local) or "ok")
+    for mb, local, words in ((12282, True, "μένει στον υπολογιστή"), (0, False, "εξωτερική εταιρεία")):
+        a = assistant(monkeypatch, mb)
+        a.cfg["project_dir"] = "/x/techmatesys-live"
+        a.ears.unload = lambda: None
+        a.ask_user = lambda q: asked.append(q) and False
+        a.handle("πες στο opencode να αλλάξει το χρώμα")
+        assert words in asked[-1] and ("Claude Code" in asked[-1]) is not local
+        count = len(opened)
+        a.ask_user = lambda q: True
+        a.handle("πες στο opencode να αλλάξει το χρώμα")
+        assert opened[count:] == [local]
+    monkeypatch.setattr(coder, "installed_models", lambda: [])  # Ollama closed: says cloud, never silently
+    a = assistant(monkeypatch, 12282)
+    a.ask_user = lambda q: asked.append(q) and False
+    a.handle("πες στο opencode να αλλάξει το χρώμα")
+    assert "εξωτερική εταιρεία" in asked[-1]
+
+
+def test_old_opencode_is_refused(monkeypatch):
+    from app import coder
+    monkeypatch.setattr(coder, "find", lambda t: "x")
+    monkeypatch.setattr(coder, "version", lambda e: 1)
+    monkeypatch.setattr(coder.subprocess, "Popen", lambda *a, **k: pytest.fail("opened without approvals"))
+    assert "παλιό" in coder.open_window({}, "x")
+
+
+def test_cloud_fallback_reaches_openrouter(monkeypatch):
+    def fail(q, cfg): raise RuntimeError("limit")
+    for name in ("gemini", "groq", "chatgpt"):
+        monkeypatch.setattr(brain, name, fail)
+    monkeypatch.setattr(brain, "openrouter", lambda q, cfg: "ναι")
+    assert brain.ask("πότε έγινε η μάχη του Μαραθώνα", {}, True) == ("ναι", "OpenRouter")
+    assert brain.local_model({"ollama_model": "gemma4:12b"}, ["gemma3:12b"]) == "gemma3:12b"
+
+
+def test_written_question_and_history(monkeypatch, tmp_path):
+    from app import chat, voice
+    monkeypatch.setattr(chat, "HISTORY", tmp_path / "h" / "history.jsonl")
+    monkeypatch.setattr(voice, "speak", lambda *a, **k: pytest.fail("a written question was spoken"))
+    monkeypatch.setattr(brain, "ask", lambda q, c, cloud: ("1453", "Gemini"))
+    a, cards = assistant(monkeypatch, 0), []
+    a.ask_user = lambda q: True
+    a.bus.show.connect(lambda *x: cards.append(x))
+    a.bus.chat.connect(lambda who, engine, text, keep: keep and chat.write_history(who, engine, text))
+    a.respond("πότε έγινε η άλωση", True)
+    a.respond("ποιο είναι το password μου", True)
+    assert chat.read_history() == [("user", "", "πότε έγινε η άλωση"), ("ai", "Gemini", "1453")]
+    assert not cards and a.typed is False
+
+
+def test_find_claude_code_not_the_desktop_app(monkeypatch, tmp_path):
+    from app import coder
+    alias = tmp_path / "WindowsApps"; alias.mkdir()
+    (alias / "claude").write_text("#!/bin/sh\n"); (alias / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", str(alias))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "l"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "r"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert coder.find("claude") is None
+    assert "ξεχωριστό πρόγραμμα" in brain.open_tool("claude", {})
+    links = tmp_path / "l" / "Microsoft" / "WinGet" / "Links"; links.mkdir(parents=True)
+    (links / "claude.exe").write_text("")
+    assert coder.find("claude") == str(links / "claude.exe")
+    native = tmp_path / ".local" / "bin"; native.mkdir(parents=True)
+    (native / "claude.exe").write_text("")
+    assert coder.find("claude") == str(native / "claude.exe")

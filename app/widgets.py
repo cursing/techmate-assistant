@@ -14,6 +14,8 @@ ICONS = {
     "paint": "M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4",
     "folder": "M3 6h6l2 2h10v11H3z",
     "save": "M4 12l5 5L20 6",
+    "send": "M4 12h15M13 6l6 6-6 6",
+    "chat": "M4 5h16v11H10l-5 4v-4H4z",
     "clear": "M6 6l12 12M18 6L6 18",
     "gear": "M12 9a3 3 0 1 0 0 6 3 3 0 1 0 0-6M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2",
     "pause": "M9 5v14M15 5v14",

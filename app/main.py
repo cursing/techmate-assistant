@@ -1,12 +1,12 @@
-import os, shutil, subprocess, sys, threading, time, webbrowser
+import os, re, shutil, subprocess, sys, threading, time, webbrowser
 from pathlib import Path
 from PySide6.QtCore import Qt, QTimer, QObject, Signal, QRectF
 from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QPen, QAction
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QSystemTrayIcon, QMenu, QWidget, QLabel, QVBoxLayout, QHBoxLayout,
                                QLineEdit, QCheckBox, QTabWidget, QFormLayout, QSlider,
-                               QFileDialog, QComboBox)
-from . import actions, brain, config, github, glass, intents, machine, techmate, update, voice, widgets
+                               QFileDialog, QComboBox, QScrollArea, QFrame)
+from . import actions, brain, chat, coder, config, github, glass, intents, machine, techmate, update, voice, widgets
 
 YELLOW, DARK = "#FDD103", "#1E1F23"
 ASSETS = config.ROOT / "app" / "assets"
@@ -20,6 +20,9 @@ QTabBar::tab:selected {{ background:{YELLOW}; color:#000; }}
 QMenu {{ background:{DARK}; }} QMenu::item:selected {{ background:{YELLOW}; color:#000; }}
 QCheckBox::indicator {{ width:34px; height:18px; border-radius:9px; background:#000; border:1px solid #888; }}
 QCheckBox::indicator:checked {{ background:{YELLOW}; border-color:{YELLOW}; }}
+QScrollBar:vertical {{ background:transparent; width:9px; }}
+QScrollBar::handle:vertical {{ background:#4a4c54; border-radius:4px; min-height:30px; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ height:0; }}
 QSlider::groove:horizontal {{ height:6px; background:#000; border-radius:3px; }}
 QSlider::handle:horizontal {{ width:16px; margin:-6px 0; background:{YELLOW}; border-radius:8px; }}
 """ + widgets.STYLE
@@ -40,8 +43,12 @@ def render(name, size=64, ring=0.0, dim=False):
     return pix
 
 
+TOOLS = {"opencode": "OpenCode", "agy": "Antigravity", "claude": "Claude Code", "codex": "Codex"}
+
+
 class Bus(QObject):
     show = Signal(str, str)
+    chat = Signal(str, str, str, bool)
     sticky = Signal(str, str)
     goodbye = Signal(str)
     state = Signal(str)
@@ -60,6 +67,9 @@ class Assistant:
         self.paused_game = self.paused_user = False
         self.push = threading.Event()
         self.alive = True
+        self.busy = threading.RLock()  # one question at a time, spoken or written
+        self.typed = False
+        self.engine = "TechMate AI"
         self.own_data = False  # the last answer has customer data: only the Windows voice reads it
 
     @property
@@ -80,8 +90,33 @@ class Assistant:
         config.save(self.cfg)
 
     def builder(self):
-        order = [self.cfg["builder"], "agy", "claude", "codex"]
-        return next((t for t in order if shutil.which(t)), self.cfg["builder"])
+        order = [self.cfg["builder"], "opencode", "agy", "claude", "codex"]
+        return next((t for t in order if coder.find(t)), "opencode")
+
+    def card(self, title, body):
+        if not self.typed:  # a written question is answered in the window
+            self.bus.show.emit(title, body)
+
+    def run_coder(self, tool, prompt, folder=None):
+        """Asks first and says where the code goes."""
+        local = tool == "opencode" and coder.runs_locally(self.cfg, self.cloud)
+        text = f"Να στείλω στο {TOOLS[tool]}: «{prompt}»;"
+        if local:
+            text += "\n\nΤοπικό μοντέλο: ο κώδικας μένει στον υπολογιστή."
+        elif tool in ("opencode", "agy"):
+            text += "\n\nΔωρεάν cloud: ο κώδικας στέλνεται σε εξωτερική εταιρεία, που μπορεί να τον κρατήσει."
+            if not folder and "techmate" in os.path.basename(self.cfg["project_dir"]).lower():
+                text += " Το project είναι του TechMate: για στοιχεία πελατών προτίμησε το Claude Code."
+        if not self.ask_user(text):
+            return "Εντάξει, το ακύρωσα"
+        if folder:
+            folder.mkdir()
+            self.use_project(folder)
+        if tool == "opencode":
+            if local:
+                self.ears.unload()  # room for the coding model on the card
+            return coder.open_window(self.cfg, prompt, local, folder)
+        return brain.open_tool(tool, self.cfg, prompt, cwd=folder)
 
     def github(self, action, arg):
         if action == "gh_clone":
@@ -104,30 +139,22 @@ class Assistant:
 
     def handle(self, text):
         action, arg = intents.parse(text)
-        self.bus.show.emit("Κατάλαβα", f"«{text}»")
+        self.card("Κατάλαβα", f"«{text}»")
         if action.startswith("gh_"):
             try:
                 return self.github(action, arg)
             except (github.Problem, subprocess.TimeoutExpired) as e:
                 return str(e)[:200]
         if action == "make":
-            tool = self.builder()
-            if not self.ask_user(f"Να ζητήσω από το {tool} να φτιάξει: «{arg}»;"):
-                return "Εντάξει, το ακύρωσα"
             folder = github.projects_dir(self.cfg) / f"{github.slug(arg)[:30] or 'neo'}-{int(time.time())}"
-            folder.mkdir()
-            self.use_project(folder)
-            return brain.open_tool(tool, self.cfg, "Φτιάξε " + arg, cwd=folder)
-        if action in ("shutdown", "restart", "claude", "codex", "agy"):
-            question = {"shutdown": "Να κλείσω τον υπολογιστή;", "restart": "Να κάνω επανεκκίνηση;"}.get(
-                action, f"Να στείλω στο {action}: «{arg}»;")
-            if not self.ask_user(question):
-                return "Εντάξει, το ακύρωσα"
+            return self.run_coder(self.builder(), "Φτιάξε " + arg, folder)
+        if action in TOOLS:
+            return self.run_coder(action, arg)
         if action in ("shutdown", "restart"):
+            if not self.ask_user({"shutdown": "Να κλείσω τον υπολογιστή;", "restart": "Να κάνω επανεκκίνηση;"}[action]):
+                return "Εντάξει, το ακύρωσα"
             actions.power(action == "restart")
             return "Σε 15 δευτερόλεπτα"
-        if action in ("claude", "codex", "agy"):
-            return brain.open_tool(action, self.cfg, arg)
         if action == "open":
             return actions.open_app(arg, self.cfg)
         if action == "play":
@@ -139,7 +166,7 @@ class Assistant:
         if action == "product":
             return actions.product(arg)
         if action == "file":
-            self.bus.show.emit("Ψάχνω το αρχείο", arg)
+            self.card("Ψάχνω το αρχείο", arg)
             hits = actions.find_files(arg)
             if not hits:
                 return f"Δεν βρήκα αρχείο {arg}"
@@ -155,7 +182,8 @@ class Assistant:
         if cloud and brain.private(arg) and not self.ask_user(
                 f"Η ερώτηση μοιάζει να έχει προσωπικά στοιχεία. Να τη στείλω στο cloud για απάντηση;\n\n«{arg}»"):
             return "Εντάξει, δεν τη στέλνω"
-        return brain.ask(arg, self.cfg, cloud)
+        reply, self.engine = brain.ask(arg, self.cfg, cloud)
+        return reply
 
     def techmate(self, question):
         try:
@@ -171,19 +199,29 @@ class Assistant:
         except techmate.Problem as e:
             return str(e)
 
-    def respond(self, text):
-        self.own_data = False
-        try:
-            self.bus.state.emit("think")
-            reply = self.handle(text)
-            self.bus.show.emit("TechMate", reply)
-            voice.beep("done", self.cfg)
-            # the online voice would send a private answer to Microsoft
-            voice.speak(reply, self.cfg, offline=self.own_data or (not self.cloud and brain.private(text + " " + reply)))
-            self.mic.q.queue.clear()  # do not hear our own voice
-        except Exception as e:
-            voice.beep("error", self.cfg)
-            self.bus.show.emit("Κάτι πήγε στραβά", str(e)[:200])
+    def respond(self, text, typed=False):
+        with self.busy:
+            self.typed, self.own_data, self.engine = typed, False, "TechMate AI"
+            keep = not techmate.secret_words(text)  # passwords and bank details are not written to the history
+            self.bus.chat.emit("user", "", text, keep)
+            try:
+                self.bus.state.emit("think")
+                reply = self.handle(text)
+                self.bus.chat.emit("ai", self.engine, reply, keep and not techmate.secret_words(reply))
+                self.card(self.engine, reply)
+                if not typed:
+                    voice.beep("done", self.cfg)
+                    # the online voice would send a private answer to Microsoft
+                    voice.speak(reply, self.cfg, offline=self.own_data or (
+                        not self.cloud and brain.private(text + " " + reply)))
+                    self.mic.q.queue.clear()  # do not hear our own voice
+            except Exception as e:
+                voice.beep("error", self.cfg)
+                self.bus.chat.emit("ai", "Κάτι πήγε στραβά", str(e)[:200], False)
+                self.card("Κάτι πήγε στραβά", str(e)[:200])
+            finally:
+                self.typed = False
+                self.bus.state.emit("idle")
 
     def listen_command(self):
         voice.beep("wake", self.cfg)
@@ -315,7 +353,8 @@ class Settings(QWidget):
         cfg = app.cfg
         self.setWindowTitle("TechMate AI — Ρυθμίσεις")
         self.setWindowIcon(QIcon(render("big.svg")))
-        self.setMinimumWidth(640)
+        self.setMinimumWidth(680)
+        self.resize(700, 660)
         outer = QVBoxLayout(self)
         head = QHBoxLayout()
         logo = QLabel()
@@ -331,7 +370,11 @@ class Settings(QWidget):
         def page(name, symbol):
             w = QWidget()
             w.setObjectName("page")
-            tabs.addTab(w, widgets.icon(symbol), name)
+            area = QScrollArea(widgetResizable=True, objectName="page")
+            area.setFrameShape(QFrame.NoFrame)
+            area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            area.setWidget(w)
+            tabs.addTab(area, widgets.icon(symbol), name)
             symbols.append(symbol)
             return QFormLayout(w)
 
@@ -383,19 +426,33 @@ class Settings(QWidget):
         f.addRow("", self.pair_info)
         self.show_pair()
         self.keys = {}
-        for key, label in (("gemini", "Κλειδί Gemini"), ("groq", "Κλειδί Groq")):
+        for key, label in (("gemini", "Κλειδί Gemini"), ("groq", "Κλειδί Groq"),
+                           ("openrouter", "Κλειδί OpenRouter")):
             edit = QLineEdit(); edit.setEchoMode(QLineEdit.Password)
             edit.setPlaceholderText("αποθηκευμένο" if safe_secret(key) else "επικόλλησε εδώ")
             self.keys[key] = edit; f.addRow(label, edit)
         for label, tool, n in (("Claude Code 1", "claude", 1), ("Claude Code 2", "claude", 2), ("ChatGPT (Codex)", "codex", 1)):
-            f.addRow(label, widgets.Button("Σύνδεση", "link", lambda t=tool, n=n: self.notice(
+            row = QHBoxLayout()
+            if n == 1:
+                row.addWidget(widgets.Button("Εγκατάσταση", "update", lambda t=tool: self.install_tool(t)))
+            row.addWidget(widgets.Button("Σύνδεση", "link", lambda t=tool, n=n: self.notice(
                 brain.open_tool(t, app.cfg, login=True, number=n))))
+            f.addRow(label, row)
         self.account = QComboBox(); self.account.addItems(["Claude Code 1", "Claude Code 2"])
         self.account.setCurrentIndex(cfg["active_claude"] - 1); f.addRow("Χρησιμοποιώ", self.account)
         self.project = QLineEdit(cfg["project_dir"]); f.addRow("Φάκελος έργου", self.project)
         f.addRow("", widgets.Button("Διάλεξε φάκελο", "folder", lambda: self.project.setText(
             QFileDialog.getExistingDirectory(self) or self.project.text())))
-        self.model = QLineEdit(cfg["ollama_model"]); f.addRow("Τοπικό μοντέλο", self.model)
+        self.model = QLineEdit(cfg["ollama_model"]); f.addRow("Μοντέλο απαντήσεων", self.model)
+        self.coder_model = QLineEdit(cfg["coder_model"]); f.addRow("Μοντέλο κώδικα", self.coder_model)
+        row = QHBoxLayout()
+        row.addWidget(widgets.Button("Εγκατάσταση Ollama", "update", self.install_ollama))
+        row.addWidget(widgets.Button("Κατέβασμα μοντέλων", "folder", self.pull_models))
+        f.addRow("Τοπικό AI", row)
+        row = QHBoxLayout()
+        row.addWidget(widgets.Button("Εγκατάσταση", "update", self.install_opencode))
+        row.addWidget(widgets.Button("Άνοιγμα", "link", self.start_opencode))
+        f.addRow("OpenCode (δωρεάν)", row)
         row = QHBoxLayout()
         row.addWidget(widgets.Button("Σύνδεση", "link", lambda: self.notice(brain.open_tool("agy", app.cfg, login=True))))
         row.addWidget(widgets.Button("Οδηγίες εγκατάστασης", "folder",
@@ -406,7 +463,7 @@ class Settings(QWidget):
         row.addWidget(widgets.Button("Σύνδεση", "link", self.login_github))
         f.addRow("GitHub", row)
         self.builder = QComboBox()
-        for label, key in (("Antigravity", "agy"), ("Claude Code", "claude"), ("ChatGPT (Codex)", "codex")):
+        for label, key in (("Αυτόματα", "auto"), ("OpenCode", "opencode"), ("Antigravity", "agy"), ("Claude Code", "claude"), ("ChatGPT (Codex)", "codex")):
             self.builder.addItem(label, key)
         self.builder.setCurrentIndex(self.builder.findData(cfg["builder"])); f.addRow("Φτιάχνει με", self.builder)
         self.projects = QLineEdit(cfg["projects_dir"])
@@ -460,7 +517,47 @@ class Settings(QWidget):
 
     def console(self, command):
         if os.name == "nt":
-            subprocess.Popen(["cmd", "/k", command], creationflags=subprocess.CREATE_NEW_CONSOLE)
+            subprocess.Popen(f'cmd /k "{command}"', creationflags=subprocess.CREATE_NEW_CONSOLE)
+
+    def install_tool(self, tool):
+        if coder.find(tool):
+            self.notice("Είναι ήδη εγκατεστημένο. Πάτα «Σύνδεση».")
+        elif tool == "claude":
+            if glass.ask("Να εγκαταστήσω το Claude Code με το winget;", self):
+                self.console("winget install -e --id Anthropic.ClaudeCode")
+        elif glass.ask("Να εγκαταστήσω το Node.js με το winget και μετά το Codex;", self):
+            self.console('winget install -e --id OpenJS.NodeJS.LTS & set "PATH=%PATH%;%ProgramFiles%\\nodejs" '
+                         '&& npm install -g @openai/codex && echo Etoimo')
+
+    def install_opencode(self):
+        if glass.ask("Να εγκαταστήσω το Node.js με το winget και μετά το OpenCode;", self):
+            self.console('winget install -e --id OpenJS.NodeJS.LTS & set "PATH=%PATH%;%ProgramFiles%\\nodejs" '
+                         '&& npm install -g @opencode/cli@2 && echo Etoimo')
+
+    def start_opencode(self):
+        local = coder.runs_locally(self.app.cfg, self.app.cloud)
+        if not local and not glass.ask("Θα ανοίξει με δωρεάν cloud: ο κώδικας του φακέλου έργου στέλνεται σε εξωτερική "
+                                       "εταιρεία, που μπορεί να τον κρατήσει. Να ανοίξει;", self):
+            return
+        try:
+            self.notice(coder.open_window(self.app.cfg, local=local))
+        except Exception as e:
+            self.notice(str(e)[:200])
+
+    def install_ollama(self):
+        if machine.cloud_only(self.app.cfg):
+            self.notice("Αυτός ο υπολογιστής δουλεύει μόνο με cloud, δεν χρειάζεται")
+        elif glass.ask("Να εγκαταστήσω το Ollama με το winget;", self):
+            self.console("winget install -e --id Ollama.Ollama")
+
+    def pull_models(self):
+        exe, names = coder.find("ollama"), [self.model.text().strip(), self.coder_model.text().strip()]
+        if not exe:
+            self.notice("Πρώτα πάτα «Εγκατάσταση Ollama»")
+        elif not all(re.fullmatch(r"[\w.:/-]+", n) for n in names):
+            self.notice("Το όνομα μοντέλου δεν είναι σωστό")
+        elif glass.ask(f"Να κατεβάσω τα {names[0]} και {names[1]}; Είναι περίπου 15 GB.", self):
+            self.console(f'"{exe}" pull {names[0]} && "{exe}" pull {names[1]}')
 
     def install_github(self):
         if glass.ask("Να εγκαταστήσω το Git και το GitHub CLI με το winget;", self):
@@ -489,7 +586,7 @@ class Settings(QWidget):
         self.setAttribute(Qt.WA_StyledBackground)
         self.setObjectName("settings")
         url = path.replace("\\", "/").replace('"', "")
-        self.setStyleSheet(f'#settings {{ border-image:url("{url}"); }} QLabel, QCheckBox, #page {{ background:transparent; }}'
+        self.setStyleSheet(f'#settings {{ border-image:url("{url}"); }} QLabel, QCheckBox, #page, #page > QWidget {{ background:transparent; }}'
                            if url else "")
 
     def save(self):
@@ -500,7 +597,7 @@ class Settings(QWidget):
                    speak=self.speak.isChecked(), sounds=self.sounds.isChecked(), volume=self.volume.value() / 100,
                    updates=self.updates.currentData(), builder=self.builder.currentData(),
                    projects_dir=self.projects.text().strip(), active_claude=self.account.currentIndex() + 1, project_dir=self.project.text(),
-                   ollama_model=self.model.text().strip(), pause_in_games=self.games.isChecked(),
+                   ollama_model=self.model.text().strip(), coder_model=self.coder_model.text().strip(), pause_in_games=self.games.isChecked(),
                    game_processes=[p.strip() for p in self.processes.text().split(",") if p.strip()],
                    background=self.background, autostart=self.autostart.isChecked(),
                    close_apps=[p.strip() for p in self.close_apps.text().split(",") if p.strip()])
@@ -602,6 +699,15 @@ def main():
                     bus.update.emit(v)
             time.sleep(6 * 3600)
 
+    def show_settings():
+        settings.show(); settings.raise_(); settings.activateWindow()
+
+    window = chat.Window(app, QIcon(render("big.svg")), render("big.svg", 52), show_settings)
+
+    def show_window():
+        window.show(); window.raise_(); window.activateWindow()
+
+    bus.chat.connect(window.add)
     bus.show.connect(lambda title, body: app.alive and overlay.display(title, body))
     bus.state.connect(lambda s: state.__setitem__(0, s))
     bus.state.connect(lambda s: app.alive and overlay.state(s))
@@ -620,9 +726,6 @@ def main():
         menu.addAction(a)
         return a
 
-    def show_settings():
-        settings.show(); settings.raise_(); settings.activateWindow()
-
     def toggle_pause():
         app.paused_user = not app.paused_user
         pause.setText("Συνέχιση μικροφώνου" if app.paused_user else "Παύση μικροφώνου")
@@ -639,6 +742,7 @@ def main():
         voice.beep("done", app.cfg)
         QTimer.singleShot(5000, close)
 
+    item("Άνοιγμα", "chat", show_window)
     item("Μίλα τώρα", "mic", app.push.set)
     item("Ρυθμίσεις", "gear", show_settings)
     pause = item("Παύση μικροφώνου", "pause", toggle_pause)
@@ -647,7 +751,7 @@ def main():
     item("Κλείσιμο", "power", close)
     tray.setContextMenu(menu)
     tray.setToolTip("TechMate AI")
-    tray.activated.connect(lambda reason: reason == QSystemTrayIcon.Trigger and app.push.set())
+    tray.activated.connect(lambda reason: reason == QSystemTrayIcon.Trigger and show_window())
     tray.show()
     bind_hotkey(app)
     threading.Thread(target=app.loop, daemon=True).start()

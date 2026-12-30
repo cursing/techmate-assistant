@@ -3,7 +3,7 @@ The models only produce text: nothing they say is ever executed."""
 import os, re, shutil, subprocess, tempfile
 from pathlib import Path
 import requests
-from . import config
+from . import coder, config
 from .intents import norm
 
 SYSTEM = "Απαντάς στα ελληνικά, σύντομα, σε 1-4 προτάσεις. Αν δεν ξέρεις κάτι, το λες."
@@ -36,24 +36,44 @@ def groq(q, cfg):
     return r.json()["choices"][0]["message"]["content"]
 
 
+def openrouter(q, cfg):
+    key = config.secret("openrouter")
+    if not key:
+        return None
+    r = requests.post("https://openrouter.ai/api/v1/chat/completions", timeout=60,
+                      headers={"Authorization": f"Bearer {key}"},
+                      json={"model": cfg["openrouter_model"], "messages": chat(q)})
+    r.raise_for_status()
+    return r.json()["choices"][0]["message"]["content"]
+
+
+def local_model(cfg, models):
+    """The chosen local model, or the previous one while the new is not downloaded yet."""
+    return next((m for m in (cfg["ollama_model"], "gemma4:12b", "gemma3:12b") if coder.has(m, models)), "")
+
+
 def ollama(q, cfg):
+    model = local_model(cfg, coder.installed_models())
+    if not model:
+        return None
     r = requests.post("http://127.0.0.1:11434/api/chat", timeout=120,
-                      json={"model": cfg["ollama_model"], "messages": chat(q), "stream": False, "keep_alive": "5m"})
+                      json={"model": model, "messages": chat(q), "stream": False, "keep_alive": "5m"})
     r.raise_for_status()
     return r.json()["message"]["content"]
 
 
 def unload(cfg):
-    try:
-        requests.post("http://127.0.0.1:11434/api/generate", timeout=5,
-                      json={"model": cfg["ollama_model"], "keep_alive": 0})
-    except requests.RequestException:
-        pass
+    """Frees the graphics card from every local model."""
+    for model in dict.fromkeys((cfg["ollama_model"], "gemma3:12b", coder.LOCAL)):
+        try:
+            requests.post("http://127.0.0.1:11434/api/generate", timeout=5, json={"model": model, "keep_alive": 0})
+        except requests.RequestException:
+            return  # Ollama is not running
 
 
 def chatgpt(q, cfg):
     """Uses the ChatGPT subscription through Codex, read-only, in an empty folder."""
-    exe = shutil.which("codex")
+    exe = coder.find("codex")
     if not exe or not (config.DATA / "codex1" / "auth.json").exists():
         return None
     with tempfile.TemporaryDirectory() as folder:
@@ -84,26 +104,31 @@ def route(q, cloud=False):
 def order(q):
     text = norm(q)
     if any(w in text for w in HARD) or len(text.split()) > 30:
-        return ["chatgpt", "gemini", "groq", "ollama"]
+        return ["chatgpt", "gemini", "groq", "openrouter", "ollama"]
     if len(text.split()) <= 4:
-        return ["ollama", "groq", "gemini", "chatgpt"]
-    return ["gemini", "groq", "ollama", "chatgpt"]
+        return ["ollama", "groq", "gemini", "openrouter", "chatgpt"]
+    return ["gemini", "groq", "ollama", "openrouter", "chatgpt"]
+
+
+LABELS = {"gemini": "Gemini", "groq": "Groq", "openrouter": "OpenRouter", "chatgpt": "ChatGPT",
+          "ollama": "Τοπικό AI"}
 
 
 def ask(q, cfg, cloud=False):
-    backends = {"gemini": gemini, "groq": groq, "ollama": ollama, "chatgpt": chatgpt}
+    """Returns (answer, name of the AI that gave it)."""
+    backends = {"gemini": gemini, "groq": groq, "openrouter": openrouter, "ollama": ollama, "chatgpt": chatgpt}
     for name in route(q, cloud):
         try:
             answer = backends[name](q, cfg)
             if answer:
-                return answer.strip()
+                return answer.strip(), LABELS[name]
         except Exception:
             continue
     if cloud:
-        return "Δεν πήρα απάντηση από το cloud. Έλεγξε το internet και τα κλειδιά στις Συνδέσεις."
+        return "Δεν πήρα απάντηση από το cloud. Έλεγξε το internet και τα κλειδιά στις Συνδέσεις.", "TechMate AI"
     if private(q):
-        return "Αυτό το κρατάω στον υπολογιστή, αλλά το Ollama δεν τρέχει."
-    return "Δεν έχω διαθέσιμο μοντέλο. Βάλε κλειδί Gemini ή Groq στις ρυθμίσεις, ή άνοιξε το Ollama."
+        return "Αυτό το κρατάω στον υπολογιστή, αλλά το τοπικό AI δεν τρέχει.", "TechMate AI"
+    return "Δεν έχω διαθέσιμο μοντέλο. Βάλε κλειδί Gemini ή Groq στις ρυθμίσεις, ή άνοιξε το Ollama.", "TechMate AI"
 
 
 def account_env(tool, number):
@@ -114,11 +139,20 @@ def account_env(tool, number):
     return env
 
 
+MISSING = {
+    "claude": "Λείπει το Claude Code. Είναι ξεχωριστό πρόγραμμα από την εφαρμογή Claude που έχεις στα Windows. "
+              "Πάτα «Εγκατάσταση» δίπλα στο Claude Code, στις Συνδέσεις.",
+    "codex": "Λείπει το Codex. Είναι ξεχωριστό πρόγραμμα από την εφαρμογή ChatGPT. "
+             "Πάτα «Εγκατάσταση» δίπλα στο ChatGPT, στις Συνδέσεις.",
+    "agy": "Λείπει το Antigravity CLI. Πάτα «Οδηγίες εγκατάστασης» δίπλα στο Antigravity, στις Συνδέσεις.",
+}
+
+
 def open_tool(tool, cfg, prompt="", login=False, number=None, cwd=None):
     """Opens the official CLI in its own window, so the user sees and approves every change."""
-    exe = shutil.which(tool)
+    exe = coder.find(tool)
     if not exe:
-        return f"Δεν βρήκα το {tool} στον υπολογιστή. Πρέπει να εγκατασταθεί πρώτα."
+        return MISSING[tool]
     args = [exe]
     if login and tool == "codex":
         args.append("login")
