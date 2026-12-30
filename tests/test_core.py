@@ -1,7 +1,7 @@
 import io, sys, zipfile, pytest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from app import actions, brain, intents, update
+from app import actions, brain, intents, techmate, update
 
 @pytest.mark.parametrize("text,want", [
     ("Άνοιξε το Battle.net.", ("open", "battle.net")),
@@ -119,6 +119,7 @@ def test_cloud_hearing(monkeypatch):
     def offline(*x, **k): raise requests.ConnectionError()
     monkeypatch.setattr(voice, "cloud_text", offline)
     assert a.hear(None, "") == "local" and "internet" in shown[-1]
+    monkeypatch.setattr(techmate, "linked", lambda: False)
     # private question: nothing is sent unless the user says yes
     sent = []
     monkeypatch.setattr(brain, "ask", lambda q, c, cloud: sent.append(q) or "ok")
@@ -126,6 +127,19 @@ def test_cloud_hearing(monkeypatch):
     a.handle("τι χρωστάει ο πελάτης Νίκος"); assert not sent
     a.ask_user = lambda q: True
     a.handle("τι χρωστάει ο πελάτης Νίκος"); assert len(sent) == 1
+    # linked to TechMate: one AI answers, saves only after yes, customer data is read offline, passwords stay here
+    monkeypatch.setattr(techmate, "linked", lambda: True)
+    saved = []
+    offer = {"k": "task", "v": {}, "say": "Ραντεβού: Νίκος"}
+    monkeypatch.setattr(techmate, "ask", lambda q: {"text": "?", "offer": offer, "own": True})
+    monkeypatch.setattr(techmate, "save", lambda o: saved.append(o) or "Αποθηκεύτηκε.")
+    a.ask_user = lambda q: False
+    a.handle("φτιάξε ραντεβού με τον Νίκο"); assert not saved and a.own_data
+    a.ask_user = lambda q: "Ραντεβού: Νίκος" in q
+    assert a.handle("φτιάξε ραντεβού με τον Νίκο") == "Αποθηκεύτηκε." and saved == [offer]
+    monkeypatch.setattr(techmate, "ask", lambda q: pytest.fail("a password question left the computer"))
+    a.ask_user = lambda q: False
+    a.handle("ποιο είναι το IBAN μου")
 
 def test_private_answer_uses_offline_voice(monkeypatch):
     from app import machine, voice
@@ -139,3 +153,54 @@ def test_private_answer_uses_offline_voice(monkeypatch):
     a.respond("τι χρωστάει ο πελάτης Νίκος")
     a.respond("πόσο κάνει")
     assert used == [True, False]
+
+
+@pytest.mark.parametrize("text,want", [
+    ("Φτιάξε ραντεβού αύριο στις 10 με τον Νίκο", "ask"),
+    ("Βάλε μου υπενθύμιση για το βράδυ", "ask"),
+    ("Βρες τον πελάτη Παπαδόπουλο", "ask"),
+    ("Τι ραντεβού έχω αύριο", "ask"),
+    ("Κλείσε τον υπολογιστή", "shutdown"),
+    ("Άνοιξε το Steam", "open"),
+    ("Φτιάξε μου μια απλή σελίδα", "make"),
+])
+def test_techmate_words(text, want):
+    assert intents.parse(text)[0] == want
+
+
+class Reply:
+    def __init__(self, data):
+        self.data = data
+
+    def json(self):
+        return self.data
+
+
+def test_techmate(monkeypatch):
+    sent, keys = [], {}
+    techmate.talk.update(at=0.0, msgs=[], own=False)
+    answers = [{"t": "a" * 64}, {"text": "Έχεις ένα.", "own": 1}, {"text": "Να το αποθηκεύσω;", "offer": {"k": "task", "v": {"title": "x"}, "say": "x"}}]
+
+    def post(url, json, timeout):
+        sent.append(json)
+        if json.get("save") and len([s for s in sent if s.get("save")]) == 1:
+            raise techmate.requests.ConnectionError()
+        return Reply({"ok": 1, "text": "Αποθηκεύτηκε."} if json.get("save") else answers.pop(0))
+
+    monkeypatch.setattr(techmate.requests, "post", post)
+    monkeypatch.setattr(techmate.config, "secret", lambda n, v=None: keys.get(n, "") if v is None else keys.__setitem__(n, v))
+    assert not techmate.linked()
+    techmate.pair("abcd-2345")
+    assert techmate.linked()
+    assert techmate.ask("τι έχω αύριο")["own"]
+    offer = techmate.ask("βάλε κι άλλο")["offer"]
+    assert [m["r"] for m in sent[2]["msgs"]] == ["u", "a", "u"]
+    assert not any(s.get("save") for s in sent)
+    assert techmate.save(offer) == "Αποθηκεύτηκε."
+    assert sent[3]["id"] == sent[4]["id"]  # lost connection: same id, saved once
+    answers.append({"text": "Τον Νίκο."})
+    assert techmate.ask("ποιον είπες;")["own"]  # a follow-up can repeat customer data
+    answers.append({"error": "pair"})
+    with pytest.raises(techmate.Problem):
+        techmate.ask("τι έχω")
+    assert techmate.secret_words("ποιο είναι το IBAN μου") and not techmate.secret_words("βρες τον πελάτη Νίκο")

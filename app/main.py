@@ -6,7 +6,7 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QSystemTrayIcon, QMenu, QWidget, QLabel, QVBoxLayout, QHBoxLayout,
                                QLineEdit, QCheckBox, QTabWidget, QFormLayout, QSlider,
                                QFileDialog, QComboBox)
-from . import actions, brain, config, github, glass, intents, machine, update, voice, widgets
+from . import actions, brain, config, github, glass, intents, machine, techmate, update, voice, widgets
 
 YELLOW, DARK = "#FDD103", "#1E1F23"
 ASSETS = config.ROOT / "app" / "assets"
@@ -60,6 +60,7 @@ class Assistant:
         self.paused_game = self.paused_user = False
         self.push = threading.Event()
         self.alive = True
+        self.own_data = False  # the last answer has customer data: only the Windows voice reads it
 
     @property
     def cloud(self):
@@ -148,20 +149,37 @@ class Assistant:
             actions.media_key({"volume_up": 0xAF, "volume_down": 0xAE, "mute": 0xAD}[action],
                               1 if action == "mute" else 5)
             return "Έγινε"
+        if techmate.linked() and not techmate.secret_words(arg):
+            return self.techmate(arg)
         cloud = self.cloud
         if cloud and brain.private(arg) and not self.ask_user(
                 f"Η ερώτηση μοιάζει να έχει προσωπικά στοιχεία. Να τη στείλω στο cloud για απάντηση;\n\n«{arg}»"):
             return "Εντάξει, δεν τη στέλνω"
         return brain.ask(arg, self.cfg, cloud)
 
+    def techmate(self, question):
+        try:
+            answer = techmate.ask(question)
+            self.own_data = answer["own"]
+            offer = answer["offer"]
+            if not offer:
+                return answer["text"]
+            if not self.ask_user(f"Να το αποθηκεύσω;\n\n{offer['say']}"):
+                techmate.cancel()
+                return "Εντάξει, δεν το αποθήκευσα"
+            return techmate.save(offer)
+        except techmate.Problem as e:
+            return str(e)
+
     def respond(self, text):
+        self.own_data = False
         try:
             self.bus.state.emit("think")
             reply = self.handle(text)
             self.bus.show.emit("TechMate", reply)
             voice.beep("done", self.cfg)
             # the online voice would send a private answer to Microsoft
-            voice.speak(reply, self.cfg, offline=not self.cloud and brain.private(text + " " + reply))
+            voice.speak(reply, self.cfg, offline=self.own_data or (not self.cloud and brain.private(text + " " + reply)))
             self.mic.q.queue.clear()  # do not hear our own voice
         except Exception as e:
             voice.beep("error", self.cfg)
@@ -356,6 +374,14 @@ class Settings(QWidget):
         f.addRow("", widgets.Button("Πρόσθεσε εφαρμογή", "folder", self.add_close_app))
 
         f = page("Συνδέσεις", "link")
+        self.pair_code = QLineEdit(); self.pair_code.setMaxLength(12)
+        self.pair_button = widgets.Button("Σύνδεση", "link", self.pair)
+        row = QHBoxLayout(); row.addWidget(self.pair_code); row.addWidget(self.pair_button)
+        f.addRow("TechMate", row)
+        self.pair_info = QLabel(); self.pair_info.setWordWrap(True)
+        self.pair_info.setStyleSheet(f"color:{YELLOW}; background:transparent;")
+        f.addRow("", self.pair_info)
+        self.show_pair()
         self.keys = {}
         for key, label in (("gemini", "Κλειδί Gemini"), ("groq", "Κλειδί Groq")):
             edit = QLineEdit(); edit.setEchoMode(QLineEdit.Password)
@@ -403,6 +429,24 @@ class Settings(QWidget):
         save = widgets.Button("Αποθήκευση", "save", self.save, primary=True)
         outer.addWidget(save, alignment=Qt.AlignRight)
         self.set_background(self.background)
+
+    def show_pair(self):
+        on = techmate.linked()
+        self.pair_code.setPlaceholderText("συνδεδεμένο" if on else "κωδικός, π.χ. ABCD-2345")
+        self.pair_info.setText("Συνδεδεμένο. Βλέπει ραντεβού, πελάτες, κατάλογο και σημειώσεις." if on else
+                               "Κωδικό βγάζεις στο TechMate: Ρυθμίσεις, Ειδοποιήσεις και βοηθός, Βοηθός στον υπολογιστή.")
+
+    def pair(self):
+        if not self.pair_code.text().strip():
+            self.notice("Γράψε πρώτα τον κωδικό")
+            return
+        try:
+            techmate.pair(self.pair_code.text())
+            self.pair_code.clear()
+            self.notice("Συνδέθηκε με το TechMate")
+        except Exception as e:
+            self.notice(str(e)[:200])
+        self.show_pair()
 
     def notice(self, text):
         glass.tell(text, self)

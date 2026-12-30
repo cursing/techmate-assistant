@@ -14,6 +14,8 @@ OPEN = r"(?:ανοιξε|ανοιξτε|ανοιξει|ανοιγε|open)"
 FIND = r"(?:βρες|βρεις|ψαξε|ψαξτε|search|find)"
 REPO = r"(?:repo|ρεπο|ριπο|ρεπό|project|προτζεκτ|εργο)"
 RULES = [
+    ("techmate", r"(?:φτιαξε|δημιουργησε|βαλε|κλεισε|γραψε|κρατα|προσθεσε|κανε) .*(?:ραντεβου|υπενθυμιση|υπενθυμηση|σημειωση|εργασια).*"),
+    ("techmate", r"(?:βρες|βρεις|ανοιξε|δειξε) (?:μου )?" + ARTICLE + r"(?:πελατη|πελατισσα|σημειωση|σημειωσεις|ραντεβου)(?: .*)?"),
     ("shutdown", r"(?:κλεισε|σβησε) " + ARTICLE + r"(?:υπολογιστη|pc|πισι)"),
     ("restart", r"(?:κανε )?επανεκκινηση(?: .*)?"),
     ("volume_up", r"(?:ανεβασε|δυναμωσε) .*(?:ηχο|ενταση|φωνη)"),
@@ -43,6 +45,8 @@ def parse(text):
     for action, pattern in RULES:
         m = re.fullmatch(pattern, clean)
         if m:
+            if action == "techmate":  # the whole sentence goes to the TechMate AI
+                return "ask", text.strip()
             arg = next((g for g in m.groups() if g), "")
             if action == "product" and re.search(FIND + r" .*καμερα", clean):
                 arg = "κάμερα " + arg
