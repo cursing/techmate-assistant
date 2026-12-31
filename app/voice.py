@@ -45,17 +45,29 @@ def cloud_problem(error):
     return "Δεν υπάρχει internet. Κάνω μόνο βασικές εντολές."
 
 
+def model_path(size):
+    """Folder of a downloaded model. Asks the internet only when the model is missing or incomplete."""
+    from faster_whisper import download_model
+    try:
+        path = download_model(size, local_files_only=True)
+        if all(Path(path, name).exists() for name in ("model.bin", "config.json", "tokenizer.json")):
+            return path
+    except Exception:
+        pass  # not downloaded yet
+    return download_model(size)
+
+
 class Ears:
     """Main model on the GPU for commands, small model on the CPU for the wake name."""
 
     def __init__(self):
         self.main = self.small = None
-        self.lock = threading.Lock()
+        self.locks = {True: threading.Lock(), False: threading.Lock()}  # wake model, main model
 
     def load(self, size, device):
         from faster_whisper import WhisperModel
         compute = "int8_float16" if device == "cuda" else "int8"
-        model = WhisperModel(size, device=device, compute_type=compute)
+        model = WhisperModel(model_path(size), device=device, compute_type=compute)
         list(model.transcribe(np.zeros(RATE, dtype=np.float32), language="el")[0])
         return model
 
@@ -74,22 +86,20 @@ class Ears:
 
     def download_small(self):
         """Keeps the small model on disk for when there is no internet, without loading it."""
-        from faster_whisper import download_model
-        download_model("small")
+        model_path("small")
 
-    def preload(self):
-        with self.lock:
-            self.model(True)
-            self.model(False)
+    def preload(self, wake):
+        with self.locks[wake]:
+            self.model(wake)
 
     def text(self, audio, lang, wake=False, hint=""):
-        with self.lock:
+        with self.locks[wake]:
             model = self.model(wake)
             parts, _ = model.transcribe(audio, language=lang, initial_prompt=hint or None, vad_filter=True)
             return " ".join(p.text for p in parts).strip()
 
     def unload(self):
-        with self.lock:
+        with self.locks[True], self.locks[False]:
             self.main = self.small = None
             gc.collect()
 

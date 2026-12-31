@@ -298,3 +298,36 @@ def test_find_claude_code_not_the_desktop_app(monkeypatch, tmp_path):
     native = tmp_path / ".local" / "bin"; native.mkdir(parents=True)
     (native / "claude.exe").write_text("")
     assert coder.find("claude") == str(native / "claude.exe")
+
+
+def test_model_path_stays_offline_when_downloaded(monkeypatch, tmp_path):
+    import types
+    from app import voice
+    calls = []
+    def download(size, local_files_only=False):
+        calls.append(local_files_only)
+        return str(tmp_path)
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(download_model=download))
+    voice.model_path("small"); assert calls == [True, False]  # incomplete: downloads
+    for name in ("model.bin", "config.json", "tokenizer.json"):
+        (tmp_path / name).write_text("x")
+    calls.clear(); voice.model_path("small"); assert calls == [True]
+
+
+def test_key_works_while_models_load(monkeypatch):
+    import threading, time
+    a = assistant(monkeypatch, 12282)
+    gate, order = threading.Event(), []
+    a.ears.preload = lambda wake: gate.wait(5)
+    a.mic.start = a.mic.stop = lambda: None
+    a.mic.utterance = lambda *x, **k: time.sleep(0.05)
+    a.listen_command = lambda: order.append("listen")
+    ready = []
+    a.bus.show.connect(lambda t, b: ready.append(b))
+    threading.Thread(target=a.loop, daemon=True).start()
+    a.push.set()
+    end = time.time() + 3
+    while not order and time.time() < end:
+        time.sleep(0.02)
+    assert order and not gate.is_set() and not ready
+    gate.set(); a.alive = False

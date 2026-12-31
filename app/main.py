@@ -68,7 +68,7 @@ class Assistant:
         self.push = threading.Event()
         self.alive = True
         self.busy = threading.RLock()  # one question at a time, spoken or written
-        self.typed = False
+        self.typed = self.listening = False
         self.engine = "TechMate AI"
         self.own_data = False  # the last answer has customer data: only the Windows voice reads it
 
@@ -283,16 +283,29 @@ class Assistant:
             if self.cloud:
                 self.cloud_startup()
                 return
-            self.bus.sticky.emit("TechMate AI", "Το σύστημα φορτώνει…")
-            self.ears.preload()
-            if self.alive:
+            self.bus.sticky.emit("TechMate AI", f"Το σύστημα φορτώνει… Το {self.cfg['hotkey'].upper()} δουλεύει ήδη.")
+            wake = threading.Thread(target=self.preload_wake, daemon=True)
+            wake.start()
+            self.ears.preload(False)
+            config.mark("main voice model")
+            wake.join()
+            if self.alive and not self.listening and self.busy.acquire(blocking=False):  # never cover an answer
+                self.busy.release()
                 voice.beep("done", self.cfg)
                 self.bus.show.emit("TechMate AI", "Το σύστημα ενεργοποιήθηκε. Είμαι έτοιμος.")
         except Exception as e:
             self.bus.show.emit("Δεν φόρτωσε το μοντέλο φωνής", str(e)[:200])
 
+    def preload_wake(self):
+        if self.cfg["wake_enabled"]:
+            try:
+                self.ears.preload(True)
+                config.mark("wake model")
+            except Exception:
+                pass  # tried again, with a message, when the microphone hears something
+
     def loop(self):
-        self.startup()
+        threading.Thread(target=self.startup, daemon=True).start()  # the key works while the models load
         while self.alive:
             try:
                 wake = self.cfg["wake_enabled"] and not self.paused_user
@@ -304,7 +317,11 @@ class Assistant:
                 self.mic.start()
                 if self.push.is_set():
                     self.push.clear()
-                    self.listen_command()
+                    self.listening = True
+                    try:
+                        self.listen_command()
+                    finally:
+                        self.listening = False
                     continue
                 self.bus.state.emit("idle")
                 audio = self.mic.utterance(lambda: self.alive and not self.push.is_set() and not self.paused_game, 6)
@@ -632,6 +649,7 @@ def bind_hotkey(app):
 
 
 def main():
+    config.mark("start")
     qt = QApplication(sys.argv)
     qt.setQuitOnLastWindowClosed(False)
     qt.setStyleSheet(STYLE)
@@ -644,7 +662,7 @@ def main():
     bus = Bus()
     app = Assistant(bus)
     overlay = glass.Overlay(render("big.svg", 144), lambda: app.mic.level)
-    settings = Settings(app)
+    pages = []  # the settings window is built when it is first opened
     widgets.CLICK_SOUND.update(on=app.cfg["sounds"], volume=app.cfg["volume"])
     tray = QSystemTrayIcon(QIcon(render("tray.svg")))
     state, tick = ["idle"], [0]
@@ -692,6 +710,7 @@ def main():
         threading.Thread(target=install_update, daemon=True).start()
 
     def check_updates():
+        time.sleep(30)  # leave the network and the disk to the start
         while app.alive:
             if app.cfg["updates"] != "off" and not app.paused_game:
                 v = update.available()
@@ -700,6 +719,9 @@ def main():
             time.sleep(6 * 3600)
 
     def show_settings():
+        if not pages:
+            pages.append(Settings(app))
+        settings = pages[0]
         settings.show(); settings.raise_(); settings.activateWindow()
 
     window = chat.Window(app, QIcon(render("big.svg")), render("big.svg", 52), show_settings)
@@ -753,6 +775,7 @@ def main():
     tray.setToolTip("TechMate AI")
     tray.activated.connect(lambda reason: reason == QSystemTrayIcon.Trigger and show_window())
     tray.show()
+    config.mark("icon")
     bind_hotkey(app)
     threading.Thread(target=app.loop, daemon=True).start()
     threading.Thread(target=app.watch_games, daemon=True).start()

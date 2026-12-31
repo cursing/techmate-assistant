@@ -1,4 +1,4 @@
-import json, os
+import json, os, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -55,3 +55,16 @@ def secret(name, value=None):
     if value is None:
         return keyring.get_password("TechMateAssistant", name) or ""
     keyring.set_password("TechMateAssistant", name, value)
+
+
+STARTED = time.monotonic()
+
+
+def mark(stage):
+    """Writes how long each step of the start took, to find what is slow on a computer."""
+    try:
+        DATA.mkdir(parents=True, exist_ok=True)
+        with (DATA / "startup.log").open("w" if stage == "start" else "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%H:%M:%S')} {time.monotonic() - STARTED:6.1f}s {stage}\n")
+    except OSError:
+        pass
